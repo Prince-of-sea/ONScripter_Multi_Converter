@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
 from PIL import Image, ImageEnhance
+from dataclasses import dataclass
 import concurrent.futures
 import numpy as np
-import struct, io, re, shutil, subprocess, os, sys, unicodedata
+import struct, io, re, shutil, subprocess, os, sys, unicodedata, mmap, tempfile, wave
 
 
 # 作品について
@@ -22,7 +23,6 @@ def title_info():
 		],
 
 		'notes': [
-			'ムービー(OP/ED/イベント)は未対応のためスキップ',
 			'主人公の名前はデフォルト(中田 友也)で固定',
 			'立ち絵の瞬き/口パク差分は未対応',
 			'おまけはCG閲覧/音楽室のみ(イベント閲覧は未実装)',
@@ -327,10 +327,145 @@ def px_to_ogg(ffmpeg: str, b: bytes, out: Path, quality: int):
 	return
 
 
+# --- ムービー(MJ)変換 ---
+# 映像のJPEGと音声のPCMは再エンコードせず、ffmpegでAVI(MJPEG + PCM s16le)へ詰め替える
+# (黒帯を付ける場合のみJPEGを再エンコード)
+
+@dataclass
+class MJInfo:
+	width: int
+	height: int
+	audio_flag: int
+	channels: int
+	sample_rate: int
+	fps: int
+	fps_den: int
+	frames: int
+	frames2: int
+	data_start: int
+	header_size: int
+	version: int
+
+
+@dataclass
+class MJFrame:
+	start: int  # フレームブロック先頭 (ファイル絶対位置)
+	jpeg: int   # JPEG先頭 (ファイル絶対位置)
+	end: int    # ブロック末尾 (ファイル絶対位置。2048B境界までのパディングは含まない)
+
+
+def mj_parse(buf):
+	if len(buf) < 0x2C:
+		raise ValueError('ファイルが小さすぎます')
+	(magic, _zero, w, h, aflag, ch, sr, fps, fden, n1, n2, ds, hsz, ver) = struct.unpack_from('<4sIHHHHIHHHHIII', buf, 0)
+	if magic != b'fMJ ':
+		raise ValueError('fMJ ヘッダではありません: %r' % magic)
+	info = MJInfo(w, h, aflag, ch, sr, fps, fden, n1, n2, ds, hsz, ver)
+	if hsz != 0x2C:
+		raise ValueError('想定外のヘッダサイズ: %d' % hsz)
+	frames = []
+	for i in range(info.frames):
+		s, j, ln = struct.unpack_from('<QQQ', buf, 0x2C + 24 * i)
+		frames.append(MJFrame(ds + s, ds + j, ds + s + ln))
+	return info, frames
+
+
+def mj_audio_bytes_per_frame(info: MJInfo):
+	# 30fpsでは5880B(1470サンプル)+8Bのゼロパディングで5888Bになっているため、
+	# 実データ長は sample_rate/fps サンプルに切り詰める
+	return info.sample_rate // info.fps * info.channels * 2
+
+
+def mj_extract_jpeg(chunk: bytes):
+	if chunk[:2] != b'\xff\xd8':
+		raise ValueError('JPEG SOI がありません')
+	end = chunk.rfind(b'\xff\xd9')
+	if end < 0:
+		raise ValueError('JPEG EOI がありません')
+	return chunk[:end + 2]
+
+
+# 中央寄せの黒帯オフセット。align(4:2:0 JPEGのMCUサイズ)の倍数に切り下げて劣化を抑える
+def mj_pad_offset(src: int, dst: int, align: int = 16):
+	return (dst - src) // 2 // max(1, align) * max(1, align)
+
+
+# JPEGを黒帯付きキャンバスに貼り直してJPEG化する
+#  - 量子化テーブルはフレームごとに異なるので、元のJPEGのテーブルをそのまま再利用する
+#  - YCbCrのまま処理してRGB変換による丸め誤差を避ける (黒 = Y0, Cb/Cr128)
+#  - 貼り付け位置とクロマ間引き(4:2:0)を元のMCU境界に揃え、再量子化の誤差をほぼ0にする
+def mj_pad_task(args: tuple):
+	jpeg, dw, dh, ox, oy = args
+	im = Image.open(io.BytesIO(jpeg))
+	qt = im.quantization
+	im.draft('YCbCr', im.size)
+	im.load()
+	if im.mode != 'YCbCr':
+		raise ValueError('想定外の JPEG モード: %s' % im.mode)
+	canvas = Image.new('YCbCr', (dw, dh), (0, 128, 128))
+	canvas.paste(im, (ox, oy))
+	out = io.BytesIO()
+	canvas.save(out, 'JPEG', qtables=qt, subsampling='4:2:0')
+	return out.getvalue()
+
+
+def mj_to_avi(ffmpeg: str, path: Path, out_path: Path, size: tuple, num_workers: int):
+	with open(path, 'rb') as fp, mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) as buf, \
+			tempfile.TemporaryDirectory(prefix='mj_') as tmp:
+		info, frames = mj_parse(buf)
+
+		# 音声: 全フレームのPCMを連結してWAV化 (ヘッダを付けるだけ)
+		wav_path = os.path.join(tmp, 'audio.wav')
+		keep = mj_audio_bytes_per_frame(info)
+		with wave.open(wav_path, 'wb') as w:
+			w.setnchannels(info.channels)
+			w.setsampwidth(2)
+			w.setframerate(info.sample_rate)
+			for fr in frames:
+				w.writeframesraw(bytes(buf[fr.start:fr.start + keep]))
+
+		pad = None
+		if size != (info.width, info.height):
+			dw, dh = size
+			if dw < info.width or dh < info.height:
+				raise ValueError('出力サイズ %dx%d が元(%dx%d)より小さい' % (dw, dh, info.width, info.height))
+			pad = (dw, dh, mj_pad_offset(info.width, dw), mj_pad_offset(info.height, dh))
+
+		cmd = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+			'-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', str(info.fps), '-i', '-',
+			'-i', wav_path,
+			'-map', '0:v', '-map', '1:a',
+			'-c:v', 'copy', '-c:a', 'pcm_s16le',
+			'-f', 'avi', str(out_path)]
+		with open(os.path.join(tmp, 'ffmpeg.log'), 'w+b') as log:
+			proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
+			ex = concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) if pad else None
+			try:
+				batch = 256
+				for i in range(0, len(frames), batch):
+					jpegs = [mj_extract_jpeg(bytes(buf[fr.jpeg:fr.end])) for fr in frames[i:i + batch]]
+					if pad:
+						jpegs = ex.map(mj_pad_task, [(j,) + pad for j in jpegs])
+					for j in jpegs:
+						proc.stdin.write(j)
+				proc.stdin.close()
+			except BrokenPipeError:
+				pass
+			finally:
+				if ex:
+					ex.shutdown()
+			rc = proc.wait()
+			if rc != 0:
+				log.seek(0)
+				raise RuntimeError('ffmpeg 失敗 (code %d):\n%s' % (rc, log.read().decode('utf-8', 'replace')))
+	return
+
+
 # --- リソース展開 ---
 
 # ファイル名の正規化 (小文字化/記号除去)
 def fname(n: str):
+	n = n.split(':')[-1] # 公式パッチの "patch/voice/patch.pk:名前" 形式はアーカイブ名を除く
 	return unicodedata.normalize('NFKC', Path(n).stem).lower().replace('@', 'x')
 
 
@@ -388,9 +523,9 @@ def extract_resource(values: dict, values_ex: dict, pre_converted_dir: Path):
 	pre_converted_dir = Path(pre_converted_dir)
 
 	ffmpeg = location_env('ffmpeg')
-	if not ffmpeg: raise FileNotFoundError('ffmpegが見つかりません(音声変換に必要です)')
+	if not ffmpeg: raise FileNotFoundError('ffmpegが見つかりません(音声/ムービー変換に必要です)')
 
-	dirs = {k: Path(pre_converted_dir / k) for k in ['b', 'c', 'm', 's', 'v', 'u', 'n']}
+	dirs = {k: Path(pre_converted_dir / k) for k in ['b', 'c', 'm', 's', 'v', 'u', 'n', 'mv']}
 	for p in dirs.values(): p.mkdir(parents=True, exist_ok=True)
 
 	tasks = []
@@ -422,6 +557,20 @@ def extract_resource(values: dict, values_ex: dict, pre_converted_dir: Path):
 
 	tasks.append((make_ui, input_dir, dirs['u']))
 	run_parallel(tasks, num_workers)
+
+	# 公式パッチ (本体の展開後に上書き。フォルダが無ければ何もしない)
+	patch_dir = input_dir / 'patch'
+	tasks = []
+	for p in (patch_dir / 'misc' / 'script').glob('*.ntk'):
+		tasks.append((shutil.copyfile, p, dirs['n'] / f'{fname(p.name)}.NTK'))
+	for pk_path in (patch_dir / 'voice').glob('*.pk'):
+		for n, o, s in pk_list(pk_path):
+			tasks.append((lambda pk_path, o, s, out: px_to_ogg(ffmpeg, pk_read(pk_path, o, s), out, 1), pk_path, o, s, dirs['v'] / f'{fname(n)}.ogg'))
+	run_parallel(tasks, num_workers)
+
+	# ムービー (内部で並列化するため1本ずつ)
+	for p in sorted(input_dir.glob('movie*/*.mj')):
+		mj_to_avi(ffmpeg, p, dirs['mv'] / f'{p.stem.lower()}.avi', (640, 480), num_workers)
 	return
 
 
@@ -474,47 +623,43 @@ def var_name(raw: bytes):
 	n = raw[3]
 	if kind == 'FLG' and n <= 69: return f'%{110 + n}'
 	if kind == 'HSC' and n <= 9: return f'%{180 + n}'
-	if kind == 'STA' and n <= 9: return f'%{190 + n}'
+	# STAはセーブをまたいで残る変数(クリア済み判定)なのでグローバル変数にする
+	if kind == 'STA' and n <= 9: return f'%{200 + n}'
 	raise ValueError(f'未対応の変数です: {kind}{n}')
 
 
 # 命令の比較種別
 def cmp_op(t: int):
-	return ['==', '!=', '>', '<', '>=', '<='][t]
+	return {0: '==', 1: '<', 2: '>', 3: '<=', 4: '>=', 10: '!='}[t]
 
 
-# 連続する選択肢レコードを1つのメニュー(0x109)にまとめる
-def ntk_merge(recs: list):
-	merged = []
-	i = 0
-	while i < len(recs):
-		p, op, a, raw = recs[i]
-		if op != 0x09:
-			merged.append(recs[i])
-			i += 1
-			continue
-		j = i
-		while j < len(recs) and recs[j][1] == 0x09: j += 1
-		nxt = recs[j][0]
-		if j - i == 1: pairs = [(a[2], a[3]), (a[4], a[5])]
-		else: pairs = [(g[2][2], g[2][3]) for g in recs[i:j]]
-		merged.append((p, 0x109, [(t, nxt if tg == 0xffffffff else tg) for t, tg in pairs], raw))
-		i = j
-	return merged
+# 命令の代入種別
+def set_op(t: int):
+	return {5: 'mov', 6: 'add', 7: 'sub', 8: 'mul', 9: 'div'}[t]
+
+
+# 選択肢レコード(0x09)の飛び先を解決する (飛び先なしは次のレコードへ進む)
+def ntk_select(recs: list):
+	out = []
+	for i, (p, op, a, raw) in enumerate(recs):
+		if op == 0x09:
+			a = [(a[2 + k * 2], recs[i + 1][0] if a[3 + k * 2] == 0xffffffff else a[3 + k * 2]) for k in range(a[1])]
+		out.append((p, op, a, raw))
+	return out
 
 
 # 1シナリオ分をONSスクリプトの行リストへ変換
 def convert_one(stem: str, b: bytes, voice_set: set):
 	r = ntk_parse(b)
 	tex, fnm = r['cTEX'], r['cFNM']
-	recs = ntk_merge(ntk_records(r['cod']))
+	recs = ntk_select(ntk_records(r['cod']))
 
 	# ジャンプ先ラベルを先に収集
 	targets = set()
 	for p, op, a, raw in recs:
 		if op == 0x0a and a[0] >> 24 != 0xff: targets.add(a[0])
 		elif op == 0x0d and a[3] >> 24 != 0xff: targets.add(a[3])
-		elif op == 0x109:
+		elif op == 0x09:
 			for t, tg in a:
 				if tg >> 24 != 0xff: targets.add(tg)
 
@@ -525,6 +670,7 @@ def convert_one(stem: str, b: bytes, voice_set: set):
 	lines = [f'*{stem}']
 	dead = False
 	jump_to = label
+	skippable = 1
 
 	for p, op, a, raw in recs:
 		if p in targets:
@@ -560,13 +706,15 @@ def convert_one(stem: str, b: bytes, voice_set: set):
 			case 0x3b:
 				lines.append('c' + ','.join(f'"{fname(ntk_str(fnm, x))}"' if x != 0xffffffff else '""' for x in a))
 
-			case 0x109:
+			case 0x09:
 				opts = [f'"{fix_text(ntk_str(tex, t))}",{jump_to(tg)}' for t, tg in a]
 				lines.append('select ' + ','.join(opts))
 				dead = True
 
 			case 0x0a:
-				lines.append(f'goto {jump_to(a[0])}')
+				dest = jump_to(a[0])
+				# startはOP再生とタイトル画面なのでresetで戻る
+				lines.append('reset' if dest == '*start' else f'goto {dest}')
 				dead = True
 
 			case 0x0d:
@@ -585,7 +733,16 @@ def convert_one(stem: str, b: bytes, voice_set: set):
 				val = int(struct.unpack('<f', struct.pack('<I', a[2]))[0])
 				v = raw[:4]
 				if v[:3] in (b'FLG', b'HSC', b'STA'):
-					lines.append(f'{"add" if a[1] == 5 else "mov"} {var_name(v)},{val}')
+					lines.append(f'{set_op(a[1])} {var_name(v)},{val}')
+
+			case 0x25:
+				# 1の間の動画はスキップ不可
+				skippable = int(not a[0])
+
+			case 0x1b:
+				lines.append('mov $44,""')
+				lines.append('bgmstop:dwavestop -1:skipoff')
+				lines.append(f'mpegplay "mv/{fname(ntk_str(fnm, a[0]))}.avi",{skippable}')
 
 			case 0x10:
 				lines.append(f'wait {int(struct.unpack("<f", struct.pack("<I", a[0]))[0]) * 2}')
@@ -606,7 +763,7 @@ def convert_scripts(sen_dir: Path, voice_set: set):
 		stem = p.stem.lower()
 		if stem == 'start': continue
 		lines = convert_one(stem, p.read_bytes(), voice_set)
-		if stem == 'ending': lines = [lines[0], 'm""', 'b"black",12', 'wait 1500', 'reset']
+		if stem == 'ending': lines[1:1] = ['m""', 'b"black",12']
 		txt += '\n'.join(lines) + '\n'
 	return txt
 
@@ -616,7 +773,7 @@ def check_flow(sen_dir: Path):
 	scripts = {}
 	for p in sorted(sen_dir.glob('*.NTK')):
 		r = ntk_parse(p.read_bytes())
-		recs = ntk_merge(ntk_records(r['cod']))
+		recs = ntk_select(ntk_records(r['cod']))
 		scripts[fname(p.stem)] = (recs, {rec[0]: i for i, rec in enumerate(recs)}, r['cFNM'])
 
 	# 1シナリオ内を全分岐たどり、出口(次のシナリオ, フラグ)の集合を返す
@@ -645,7 +802,7 @@ def check_flow(sen_dir: Path):
 			match op:
 				case 0x0a:
 					go(a[0], fl)
-				case 0x109:
+				case 0x09:
 					for t, tg in a: go(tg, fl)
 				case 0x0d:
 					val = int(struct.unpack('<f', struct.pack('<I', a[2]))[0])
@@ -654,7 +811,7 @@ def check_flow(sen_dir: Path):
 					else: todo.append((i + 1, fl))
 				case 0x14:
 					val = int(struct.unpack('<f', struct.pack('<I', a[2]))[0])
-					d[key] = d.get(key, 0) + val if a[1] == 5 else val
+					d[key] = d.get(key, 0) + val if a[1] == 6 else val
 					todo.append((i + 1, tuple(sorted(d.items()))))
 				case _:
 					todo.append((i + 1, fl))
@@ -698,7 +855,7 @@ def check_labels(txt: str):
 
 # ステータス変数の初期化命令(新規ゲーム開始時)
 def clear_vars():
-	nums = list(range(110, 170)) + list(range(180, 200))
+	nums = list(range(110, 170)) + list(range(180, 190))
 	return '\n'.join(':'.join(f'mov %{n},0' for n in nums[i:i + 10]) for i in range(0, len(nums), 10))
 
 
@@ -800,6 +957,8 @@ return
 
 	setwindow 88/%100,372/%100,21,3,22/%100,22/%100,0,8/%100,20,0,1,"u/w.png",21/%100,336/%100
 	abssetcursor 1,":a/60,30,2;u/k.png",524/%100,442/%100
+	bgmstop:dwavestop -1:skipoff
+	mpegplay "mv/op.avi",1
 ;----------------------------------------
 *title
 	csp -1:mov $41,"":mov $42,"":mov $43,""
