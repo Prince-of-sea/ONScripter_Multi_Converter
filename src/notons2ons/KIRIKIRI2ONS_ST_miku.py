@@ -28,7 +28,6 @@ def title_info():
 			'立ち絵の初期位置がたまにずれる',
 			'多少画像表示に抜けがあるかも',
 			'画面左下のボタンは全て未実装',
-			'スクロールはフェードで代用',
 			'セーブ/ロード画面は簡略化',
 			'CGモードは超簡易実装',
 		]
@@ -105,9 +104,14 @@ $6 ,グラフィックモード指定
 %9 ,btnwait
 %10,layermove スプライト番号
 %11,layermove time
-%12,layermove x
-%13,layermove y
-%14,layermove 透過度(濃255←→0薄)
+%12,layermove X移動量
+%13,layermove Y移動量
+%14,layermove 透過度変化量(濃255←→0薄)
+%15,layermove 移動済みX
+%16,layermove 移動済みY
+%17,layermove 移動済み透過度
+%18,layermove 経過時間
+%19,立ち絵の中心X座標 - getparam
 
 %200,クリアフラグ
 '''
@@ -161,46 +165,56 @@ return
 return
 
 
+;スプライトのスクロール(番号,時間,X移動量,Y移動量,透過度変化量)
 *layermove
-	;スクロールやろうとしたけど技術力がなかった
 	saveoff
 	getparam %10,%11,%12,%13,%14
 
-	amsp %10,%12,%13
-	print %11
+	mov %15,0:mov %16,0:mov %17,0	;移動済みの量
+	resettimer
 
-	if %14==0 vsp %10,0:print 2
+*layermove_loop
+	gettimer %18
+	isskip %8
+	if %8==1 mov %18,%11
+	if %18>%11 mov %18,%11
+
+	msp %10,%12*%18/%11-%15,%13*%18/%11-%16,%14*%18/%11-%17
+	mov %15,%12*%18/%11:mov %16,%13*%18/%11:mov %17,%14*%18/%11
+	print 1
+
+	if %18<%11 wait 10:goto *layermove_loop
 	saveon
 return
 
 
-;立ち絵表示
+;立ち絵表示(パス,中心X座標,スプライト番号)
 *tati
 	;lsp2のレイヤー表示順指定がONSでうまくいかないため
 	;仕方なく相対指定をlspで再現する感じ
 	;誰かもっと良いやり方知ってたら教えて...
 
-	getparam $2,$3,%6
+	getparam $2,%19,%6
 	vsp 1,0:vsp 0,0
+	if %6==6 csp 5:csp 4
 
 	lsph %6,$2,0,0		;仮呼び出し
 	getspsize %6,%3,%4	;サイズ取得
 
-	;相対位置計算
-	mov %3,400-(%3/2)
-	mov %4,300-(%4/2)
+	;相対位置計算(指定位置の左右中央・下揃え)
+	mov %3,%19-(%3/2)
+	mov %4,600-%4
 
 	amsp %6,%3,%4	;本来の位置に移動
 	vsp %6,1			;表示
 return
 
 
-;背景表示
+;背景表示(立ち絵等は残す)
 *bgdef
 	getparam $4,%7
 
-	vsp 0,0:vsp 1,0:vsp 2,0:vsp 6,0
-	csp 5:csp 4:csp 3
+	vsp 0,0:vsp 1,0:vsp 2,0
 	print 0
 
 	bg $4,%7
@@ -213,7 +227,6 @@ return
 	print 2
 
 	csp 5:csp 4:csp 3
-	monocro off
 	print 0
 return
 
@@ -379,6 +392,35 @@ def effect_edit(t, f, effect_startnum, effect_list):
 	return str(list_num), effect_startnum, effect_list
 
 
+#-------------------pos指定時の原作でのレイヤー座標--------------------
+def pos_center(pos):
+	return {'l': 200, 'lc': 300, 'c': 400, 'rc': 500, 'r': 600}[pos]
+
+
+def layer_point(image_path, pos):
+	with Image.open(image_path) as im:
+		return [pos_center(pos) - im.width//2, 600 - im.height, 255]
+
+
+#-------------------背景画像の場所--------------------
+def bg_folder(same_hierarchy, storage):
+	#原作はフォルダ指定無しで検索するのでCGが背景指定されることもある
+	for folder in ['bgimage', 'image']:
+		if os.path.exists(os.path.join(same_hierarchy, folder, storage + '.png')): return folder
+	return 'bgimage'
+
+
+#-------------------セピア画像作成--------------------
+def image_convert_sepia(path):
+	im = Image.open(path + '.png').convert('RGBA')
+
+	#原作のgrayscale=true rgamma=1.3 ggamma=1.1を再現
+	gray = im.convert('RGB').convert('L', (54/256, 183/256, 19/256, 0))
+	r, g = [gray.point([int((i/255)**(1/gamma)*255 + 0.5) for i in range(256)]) for gamma in [1.3, 1.1]]
+
+	Image.merge('RGBA', (r, g, gray, im.getchannel('A'))).save(path + '_sepia.png')
+
+
 #-------------------パッチ適用--------------------
 def patch(patch_dir, scenario_dir, image_dir):
 	for patch_path in glob.glob(os.path.join(patch_dir, '*')):
@@ -425,6 +467,12 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 	trans_time = ''
 	quake_nsc = ''
 	move_nsc = ''
+
+	#krレイヤーごとの表示状態(move用)
+	layer_state = {}
+
+	#セピア版を作成する画像
+	sepia_list = set()
 
 	txt = default_txt()
 
@@ -480,6 +528,13 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 								line = 'isskip %8:if %8==1 ' + line
 							elif cond =='kag.skipMode < 3':
 								line = 'isskip %8:if %8!=1 ' + line
+							elif kakko_dict.get('canskip') != 'false':
+								#メニューのskipでは飛ばし、Ctrlでは短縮されるようquakeで待つ
+								line = 'isskip %8:if %8!=1 quake 0,' + time
+							elif txt.splitlines()[-1].startswith('quake'):
+								#叩かれる演出の合間はskip中に止めない
+								#waitはskipで短縮されないので、短縮される揺れ幅0のquakeで代用(Ctrlでも有効)
+								line = 'quake 0,' + time
 
 					elif kr_cmd == 'hsDispEvent':
 						#visible = kakko_dict.get('visible')
@@ -490,16 +545,16 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 
 						if mode == '0':#CG - 通常フェード
 							s1, effect_startnum, effect_list = effect_edit(time, 'fade', effect_startnum, effect_list)
-							line = 'cltati:bgdef "image\\' + storage + '.png",' + s1
+							line = 'bgdef "image\\' + storage + '.png",' + s1
 						elif mode == '1':#CG - 白
 							s1, effect_startnum, effect_list = effect_edit(time2, 'fade', effect_startnum, effect_list)
-							line = 'cltati:bgdef ":c;bgimage\\bg_white.bmp",' + s1 + 'lsp 5,":a;image\\' + storage + '.png",0,0:print ' + s1
+							line = 'cltati:bgdef ":c;bgimage\\bg_white.bmp",' + s1 + ':bgdef "image\\' + storage + '.png",' + s1
 						elif mode == '2':#CG - 黒
 							s1, effect_startnum, effect_list = effect_edit(time2, 'fade', effect_startnum, effect_list)
-							line = 'cltati:bgdef ":c;bgimage\\bg_black.bmp",' + s1 + 'lsp 5,":a;image\\' + storage + '.png",0,0:print ' + s1
+							line = 'cltati:bgdef ":c;bgimage\\bg_black.bmp",' + s1 + ':bgdef "image\\' + storage + '.png",' + s1
 						elif mode == '4':#背景 - 黒
 							s1, effect_startnum, effect_list = effect_edit(time2, 'fade', effect_startnum, effect_list)
-							line = 'cltati:bgdef ":c;bgimage\\bg_black.bmp",' + s1 + 'bgdef "bgimage\\' + storage + '.png",' + s1
+							line = 'cltati:bgdef ":c;bgimage\\bg_black.bmp",' + s1 + ':bgdef "bgimage\\' + storage + '.png",' + s1
 
 					elif kr_cmd == 'image':
 						#visible = kakko_dict.get('visible')
@@ -507,8 +562,15 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 						storage = kakko_dict.get('storage')
 						layer = kakko_dict.get('layer')
 
+						suffix = '_sepia' if grayscale else ''
+
 						if layer == 'base':
-							line = 'cltati:bgdef "bgimage\\' + storage + '.png",2'
+							folder = bg_folder(same_hierarchy, storage)
+							if grayscale: sepia_list.add(os.path.join(same_hierarchy, folder, storage))
+							line = 'bgdef "' + folder + '\\' + storage + suffix + '.png",2'
+
+						elif kakko_dict.get('visible') == 'false':
+							line = 'csp 6:csp 5' if layer == '0' else 'csp ' + str(int(5-int(layer)))
 
 						else:
 							#opacity = kakko_dict.get('opacity')
@@ -520,14 +582,24 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 							#kr→nscレイヤー   0=cg[s5] / 1=cg上[s4] / 2=カットイン[s3]  他は適当
 							layer2 = str(int(5-int(layer)))
 							if not pos:
-								line = 'lsph ' + layer2 + ',":a;image\\' + storage + '.png",' + left + ',' + top + ':print 2'
+								opacity = kakko_dict.get('opacity') if kakko_dict.get('opacity') else '255'
+								alpha = '' if opacity == '255' else ',' + opacity
+								if grayscale: sepia_list.add(os.path.join(same_hierarchy, 'image', storage))
+								line = 'lsph ' + layer2 + ',":a;image\\' + storage + suffix + '.png",' + left + ',' + top + alpha + ':print 2'
+								layer_state[layer] = {'sprite': layer2, 'point': [int(left), int(top), int(opacity)]}
 							else:
 								if pos == 'c':
 									#今作見た感じposはfgimageのcしかなさそう
-									line = 'tati ":a;fgimage\\' + storage + '.png","",' + layer2
-						
-						if grayscale:#今作のモノクロ全部セピアっぽい
-							line = 'monocro #eeccaa:print 0:' + line
+									if grayscale: sepia_list.add(os.path.join(same_hierarchy, 'fgimage', storage))
+									line = 'tati ":a;fgimage\\' + storage + suffix + '.png",' + str(pos_center(pos)) + ',' + layer2
+									layer_state[layer] = {'sprite': layer2, 'point': None, 'file': os.path.join('fgimage', storage + '.png'), 'pos': pos}
+
+							#立ち絵(s6)と同じkrレイヤー0なので入れ替える
+							if layer == '0' and line != linedef: line = 'csp 6:' + line
+
+					elif kr_cmd == 'freeimage':
+						layer = kakko_dict.get('layer')
+						line = 'csp 6:csp 5' if layer == '0' else 'csp ' + str(int(5-int(layer)))
 
 					elif kr_cmd == 'trans':
 						trans_time = kakko_dict.get('time')
@@ -551,11 +623,11 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 						elif hmax == vmax:
 							quake_nsc = 'quake ' + hmax + ',' + time
 						elif vmax == '0':
-							quake_nsc = 'isskip %8:if %8==1 quakex ' + hmax + ',' + time
+							quake_nsc = 'quakex ' + hmax + ',' + time
 						elif hmax == '0':
-							quake_nsc = 'isskip %8:if %8==1 quakey ' + vmax + ',' + time
-						else:
-							quake_nsc = 'isskip %8:if %8==1 quakex ' + hmax + ',' + time + ':quakey ' + vmax + ',' + time
+							quake_nsc = 'quakey ' + vmax + ',' + time
+						else:#縦横を順に揺らすと時間が倍になるので大きい方でまとめる
+							quake_nsc = 'quake ' + max(hmax, vmax, key=int) + ',' + time
 
 						#line = ';処理済\t' + line
 						line = ''
@@ -569,7 +641,9 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 					elif kr_cmd == 'hsChgCutin':
 						storage = kakko_dict.get('storage')
 						if storage:
-							line = 'tati ":a;image\\' + storage + '.png","",3'
+							s1, effect_startnum, effect_list = effect_edit('600', 'fade', effect_startnum, effect_list)
+							line = 'tati ":a;image\\' + storage + '.png",' + str(pos_center('c')) + ',3:print ' + s1
+							layer_state['2'] = {'sprite': '3', 'point': None, 'file': os.path.join('image', storage + '.png'), 'pos': 'c'}
 						else:
 							line = 'csp 3:print 2'
 
@@ -593,16 +667,28 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 						time = kakko_dict.get('time') if kakko_dict.get('time') else '1000'
 						rule = kakko_dict.get('rule') if kakko_dict.get('rule') else 'fade'
 						s1, effect_startnum, effect_list = effect_edit(time, rule, effect_startnum, effect_list)
-						line = 'cltati:bgdef "bgimage\\' + storage + '.png",' + s1
+						folder = bg_folder(same_hierarchy, storage)
+						suffix = ''
+
+						if kakko_dict.get('sepia') == 'true':
+							sepia_list.add(os.path.join(same_hierarchy, folder, storage))
+							suffix = '_sepia'
+
+						line = 'bgdef "' + folder + '\\' + storage + suffix + '.png",' + s1
+
+						#mode=2のみ立ち絵等を消去
+						if kakko_dict.get('mode') == '2': line = 'cltati:' + line
 
 					elif kr_cmd == 'hsChgFgi':
 						storage1 = kakko_dict.get('storage1')
 						pos1 = kakko_dict.get('pos1') if kakko_dict.get('pos1') else ''
 
 						if storage1:
-							line = 'tati ":a;fgimage\\' + storage1 + '.png","' + pos1 + '",6:print 2'
+							pos1 = pos1 if pos1 in ['l', 'lc', 'rc', 'r'] else 'c'
+							line = 'tati ":a;fgimage\\' + storage1 + '.png",' + str(pos_center(pos1)) + ',6:print 2'
+							layer_state['0'] = {'sprite': '6', 'point': None, 'file': os.path.join('fgimage', storage1 + '.png'), 'pos': pos1}
 						else:
-							line = 'vsp 6,0'
+							line = 'csp 6:csp 5:csp 4:print 2'
 
 					elif kr_cmd == 'move':
 						#accel = kakko_dict.get('accel')
@@ -610,16 +696,22 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 						time = kakko_dict.get('time')
 						path = kakko_dict.get('path')
 
-						#kr→nscレイヤー   0=cg[s5] / 1=cg上[s4] / 2=カットイン[s3]  他は適当
-						layer2 = str(int(5-int(layer)))
+						#同じkrレイヤーでも立ち絵(s6)とCG(s5)があるので直前の表示内容から判定
+						state = layer_state[layer]
+						point = state['point'] or layer_point(os.path.join(same_hierarchy, state['file']), state['pos'])
 
 						path_list = re.findall(r'\(([0-9-]+),([0-9-]+),([0-9-]+)\)', path)
-						time2 = str(int(int(time)/len(path_list)))
 
+						#krのtimeは1点ごとの移動時間
+						#ONS側では現在座標を取得できないので移動量で指定
 						for a in path_list:
-							move_nsc += ':' if (not move_nsc == '') else ''		
-							s1, effect_startnum, effect_list = effect_edit(time2, 'fade', effect_startnum, effect_list)
-							move_nsc += 'layermove '+layer2+','+s1+','+a[0]+','+a[1]+','+a[2]
+							next_point = [int(v) for v in a]
+							delta = ','.join(str(n - p) for n, p in zip(next_point, point))
+							move_nsc += ':' if (not move_nsc == '') else ''
+							move_nsc += 'layermove ' + state['sprite'] + ',' + time + ',' + delta
+							point = next_point
+
+						state['point'] = point
 
 						#line = ';処理済\t' + line
 						line = ''
@@ -630,7 +722,7 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 					
 					elif kr_cmd == 'hsFlush':
 						storage = kakko_dict.get('storage')#どうせ白塗り
-						line = 'lsp 3,"bgimage\\' + storage + '.png":print 2:csp 3:print 2'
+						line = 'lsp 3,"bgimage\\' + storage + '.png",0,0:print 2:csp 3:print 2'
 
 					elif kr_cmd == 'hsPlaySE':
 						storage = kakko_dict.get('storage')
@@ -647,6 +739,8 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 
 						if storage:
 							line = 'bgm "bgm\\' + storage + '.ogg"'
+						else:
+							line = 'stopfadeout 2500'
 
 					elif kr_cmd == 'xchgbgm':
 						#overlap = kakko_dict.get('overlap')
@@ -723,6 +817,10 @@ def text_cnv(same_hierarchy, scenario_dir, image_dir, sound_dict):
 	txt = txt.replace(r';<<-EFFECT->>', add0txt_effect)
 
 	open(os.path.join(same_hierarchy,'0.txt'), 'w', encoding='cp932', errors='ignore').write(txt)
+
+	#セピア画像作成(マクロ定義内の"%storage"等は除外)
+	with concurrent.futures.ThreadPoolExecutor() as executor:
+		list(executor.map(image_convert_sepia, [p for p in sepia_list if os.path.exists(p + '.png')]))
 
 
 #--------------------main--------------------
