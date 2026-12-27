@@ -5,49 +5,49 @@ import concurrent.futures
 import shutil, tempfile, re
 
 
-# if文管理用
-class IfClass:
-	"""if文管理用 多重ifに対応、caseにも一応対応だが、多重caseはめんどいので非対応(そんなのあるのか？)"""
+# if/case文管理用
+class BlockClass:
+	"""if/case文管理用 スタックで管理するので多重if・多重caseに対応"""
 
 	# コンストラクタ
 	def __init__(self):
-		self.useiflist = []
+		self.stack = []
 		self.count = 0
 
-		self.casevar = ''
-		self.casecount = 0
-
-	#####
-	def appendUseif(self, useif):
-		self.useiflist.append(useif)
-	
-	def getUseif(self):
-		return self.useiflist[-1]
-	
-	def popUseif(self):
-		return self.useiflist.pop()
-
-	def incrementCount(self):
+	def open_if(self, cond: str):
+		self.stack.append({'type': 'if', 'no': self.count, 'cond': cond, 'else': False, 'replay': False})
 		self.count += 1
-	
-	def getCount(self):
-		return self.count
-	
-	#####
-	def setCaseVar(self, casevar):
-		self.casevar = casevar
+		return self.stack[-1]
 
-	def getCaseVar(self):
-		return self.casevar
-	
-	def incrementCaseCount(self):
-		self.casecount += 1
-	
-	def resetCaseCount(self):
-		self.casecount = 0
-	
-	def getCaseCount(self):
-		return self.casecount
+	def open_case(self, var: str):
+		self.stack.append({'type': 'case', 'no': self.count, 'var': var, 'ans': 0})
+		self.count += 1
+
+	def else_(self):
+		b = self.stack[-1]
+		b['else'] = True
+		b['replay'] = False
+		return f'goto *if_end_{b["no"]}\n*if_else_{b["no"]}'
+
+	def ans(self, val: str):
+		b = self.stack[-1]
+		txt = f'goto *case_end_{b["no"]}\n' if b['ans'] else ''
+		txt += (f'*case_{b["no"]}_{b["ans"]}\n' +\
+			f'if {b["var"]}!={val} goto *case_{b["no"]}_{b["ans"]+1}')
+		b['ans'] += 1
+		return txt
+
+	def end(self):
+		# 原作側に余分な\endがあるので無視する
+		if not self.stack: return ''
+
+		b = self.stack.pop()
+		if b['type'] == 'case': return f'*case_{b["no"]}_{b["ans"]}\n*case_end_{b["no"]}'
+		if b['else']: return f'*if_end_{b["no"]}'
+		return f'*if_else_{b["no"]}'
+
+	def in_replay(self):
+		return any(b.get('replay') for b in self.stack)
 
 
 # 変数管理用
@@ -69,12 +69,7 @@ class VarClass:
 			self.vardict[str] = self.num
 			self.num += 1
 		
-		# ResultStr[0] ← こいつ以外文字なさそうなんで
-		if (str in [r'resultstr[0]']):
-			r = f'${self.vardict[str]}'
-
-		else:
-			r = f'%{self.vardict[str]}'
+		r = f'%{self.vardict[str]}'
 	
 		return r
 
@@ -132,15 +127,12 @@ def title_info():
 
 		'notes': [
 			'旧パッケージ版(Vista対応版ではないもの)はそもそも変換非対応',
-			'好感度調整の実装が不完全なため分岐はすべて選択肢で実装',
-			'一部シナリオ遷移が不自然(同じ会話が繰り返し出るなど)',
 			'セーブ、ロード、コンフィグ画面など基本UIは簡略化',
 			'一部エフェクト(フラッシュなど)で立ち絵が消えない',
 			'おまけは回想モード以外すべて未実装',
-			'回想モードは最初から全部開放',
-			'アモーレ収集選択は全部固定',
+			'回想モードは最初から全部開放、一覧画面は文字のみ',
 			'画面遷移はフェードのみ',
-			'選択肢画面簡略化',
+			'選択肢、アモーレ収集画面は簡略化',
 		]
 	}
 
@@ -246,7 +238,10 @@ def extract_archive_b(b_path: Path):
 
 
 # 0.txtにはじめから書いておくもの (旧コンバータdefault.txt相当)
-def default_txt(txt: str, val_txt: str = '', add0txt_effect: str = '', rs:str = '', sb:str = ''):
+def default_txt(txt: str, val_txt: str = '', add0txt_effect: str = '', tale:str = '', amore:str = '', flg_base:int = 0, replay:str = ''):
+
+	# アモーレ収集画面の移動先(愛撫～SM x ノーマル/ハード/スーパーハード)
+	hs_jump = '\n'.join(f'\tif %1=={i*3+j} goto *l_rikh_{i+1:02}{lv}_top' for i in range(13) for j, lv in enumerate('abc'))
 
 	return f''';mode800,value1000
 *define
@@ -271,7 +266,6 @@ effect 10,10,50
 
 pretextgosub *pretext_lb
 defsub chara_def
-defsub select_def
 game
 ;----------------------------------------
 *pretext_lb
@@ -304,62 +298,97 @@ return
 	;"mei", "meiT000", "center"
 
 return
+;----------------------------------------
+;アモーレ収集選択画面(原作のHSelect)
+;スプライト100-112=ノーマル / 113-125=ハード / 126-138=スーパーハード / 139=GO / %10=選択中
+*hselect
+	skipoff:textoff:dwavestop 0
+	csp -1:mov $21,"":mov $22,"":mov $23,""
+	mov %10,0
+	savepoint
 
-*select_def
-	getparam $0,$1,$2,$3
+*hselect_draw
+	bclear:csp -1
+	lsp 190,"script/hselect/image/hbg.png",0,0
 
-	;とりあえず名前削除
-	lsp 8,":s;#FFFFFF　",80,440
+	mov %1,{amore}/10*10
+	if %1>=100 mov %1,99
+	itoa $12,%1
+	if %1==0 mov $12,"00"
+	lsp 170,"script/hselect/image/amopoint"+$12+".png",573,472
 
-	;◆選択肢
-	select $0,*sel0,
-	       $1,*sel1,
-		   $2,*sel2,
-		   $3,*sel3
-	
-	*sel0
-		mov {sb},0:return
-	*sel1
-		mov {sb},1:return
-	*sel2
-		mov {sb},2:return
-	*sel3
-		mov {sb},3:return
+	for %1=0 to 12
+		gosub *hselect_row
+	next
+
+	lsp 139,":a/3,0,3;script/hselect/image/gobtn_.png",665,340
+	if %10==0 cell 139,2
+	if %10!=0 gosub *hselect_preview
+	print 10
+
+*hselect_loop
+	btnwait %0
+	if %0==-1 systemcall rmenu:skipoff:goto *hselect_draw
+	if %0<100 goto *hselect_loop
+	dwave 1,"script/hselect/image/hselbtn.b/se501.ogg"
+	if %0!=139 mov %10,%0:goto *hselect_draw
+
+	mov %1,%10-100
+	mov %2,%1 mod 13
+	mov %3,%1/13+1
+	mov %4,{flg_base}+%2
+	mov %%4,%3
+	mov %1,%2*3+%3-1
+	bclear:csp -1:print 9
+{hs_jump}
+goto *hselect
+
+*hselect_row
+	mov %2,80+%1*35
+	if %1>=3 add %2,20
+	if %1>=8 add %2,25
+
+	;%3=解放される話数 %5=選択済みの段階
+	mov %3,1
+	if %1>=4 if %1<=7 mov %3,%1-2
+	if %1>=9 mov %3,%1-7
+	mov %4,{flg_base}+%1
+	mov %5,%%4
+	itoa $12,%1
+	if %1<10 mov $12,"0"+$12
+	if {tale}>=%3 lsp 150+%1,"script/hselect/image/hselect"+$12+".png",75,%2
+
+	mov %6,100+%1:mov %7,0:mov %8,250:mov $13,"n"
+	if %5>=2 mov %7,1
+	if {tale}>=%3 gosub *hselect_btn
+
+	mov %6,113+%1:mov %7,0:mov %8,300:mov $13,"h"
+	if %5>=3 mov %7,1
+	if %5>=1 gosub *hselect_btn
+
+	mov %6,126+%1:mov %7,0:mov %8,350:mov $13,"sh"
+	if {tale}>=4 if %5>=2 gosub *hselect_btn
 return
-;----------------------------------------
-*hselectmenu
-mov %40,%40+1
 
-;以下順番に流す
-;2作るときは当然全変更
+*hselect_btn
+	lsp %6,":a/4,0,3;script/hselect/image/hlvbtn"+$13+"_.png",%8,%2
+	if %7==1 cell %6,3:return
+	if %10==%6 cell %6,2:return
+	spbtn %6,%6
+return
 
-if %40==1  gosub *l_rikh_01a_op
-if %40==2  gosub *l_rikh_02a_op
-if %40==3  gosub *l_rikh_03a_op
-if %40==4  gosub *l_rikh_01b_op
-if %40==5  gosub *l_rikh_04a_op
-if %40==6  gosub *l_rikh_09a_op
-if %40==7  gosub *l_rikh_04b_op
-if %40==8  gosub *l_rikh_09b_op
-if %40==9  gosub *l_rikh_10a_op
-if %40==10 gosub *l_rikh_05a_op
-if %40==11 gosub *l_rikh_10b_op
-if %40==12 gosub *l_rikh_05b_op
-if %40==13 gosub *l_rikh_02b_op
-if %40==14 gosub *l_rikh_06a_op
-if %40==15 gosub *l_rikh_12a_op
-if %40==16 gosub *l_rikh_12b_op
-if %40==17 gosub *l_rikh_12c_op
-if %40==18 gosub *l_rikh_08a_op
-if %40==19 gosub *l_rikh_08b_op
-if %40==20 gosub *l_rikh_08c_op
-
-;エラー対策用 本来は選択したシナリオから直接gotoへ飛ぶ
-goto *l_control_Hselect
-;----------------------------------------
-*ans_jump_192_1
-;規定回数以上無駄行動取ったときそのまま例外飛ぶのでそれ対策
-goto *l_control_Hselect
+*hselect_preview
+	mov %1,%10-100
+	mov %2,%1 mod 13
+	mov %3,%1/13
+	itoa $12,%2
+	if %2<10 mov $12,"0"+$12
+	if %3==0 mov $13,"n"
+	if %3==1 mov $13,"h"
+	if %3==2 mov $13,"sh"
+	lsp 171,"script/hselect/image/hlvselect"+$12+$13+".png",475,60
+	spbtn 139,139
+return
 ;----------------------------------------
 *staffroll
 
@@ -574,11 +603,10 @@ print 1
 return
 ;----------------------------------------
 *scenesel_start
-bgmstop:csp -1:bg black,9
+stop:csp -1:textoff:mov $21,"":mov $22,"":mov $23,"":bg black,9
 bg "script/scenemode/image/scenebg.png",8
 lsp 200,":c;>800,600,#000000",0,0,128
 bgm "bgm/BGM15.ogg"
-mov %195,1
 lsp 100,":s;#FFFFFF#AAAAAA{str(b'\xef\xbc\xae\xef\xbc\x9a\xe6\x92\xab\xe6\x84\x9b'.decode('utf-8')[::-1])}",  0,  0
 lsp 101,":s;#FFFFFF#AAAAAA{str(b'\xef\xbc\xa8\xef\xbc\x9a\xe6\x92\xab\xe6\x84\x9b'.decode('utf-8')[::-1])}",  0, 25
 lsp 102,":s;#FFFFFF#AAAAAA{str(b'\xef\xbc\xa8\xef\xbc\xb3\xef\xbc\x9a\xe6\x92\xab\xe6\x84\x9b'.decode('utf-8')[::-1])}",  0, 50
@@ -644,14 +672,7 @@ lsp 161,":s;#FFFFFF#AAAAAA{str(b'\xe8\xbe\xb1\xe9\x99\xb5\xe3\x82\xa4\xe3\x83\xa
 lsp 162,":s;#FFFFFF#AAAAAA{str(b'\xef\xbc\xa8\xe3\x82\x8b\xe3\x81\x82\xe6\x84\x9b\xe3\x81\xae\xe3\x81\xa6\xe3\x82\x81\xe5\x88\x9d'.decode('utf-8')[::-1])}",500,350
 lsp 163,":s;#FFFFFF#AAAAAA{str(b'\xe5\xae\xb4\xe3\x82\x8b\xe3\x81\xaa\xe8\x89\xb6\xe5\xa6\x96'.decode('utf-8')[::-1])}",500,375
 
-
-;めんどくなったので
-lsp 164,":s;#FFFFFF☆☆☆☆☆☆☆☆☆☆", 525,425
-lsp 165,":s;#FFFFFF再生後はメニューから", 525,450
-lsp 166,":s;#FFFFFFタイトルに戻ってね　", 525,475
-lsp 167,":s;#FFFFFF一部シーンは読み続け", 525,500
-lsp 168,":s;#FFFFFFると強制終了するかも", 525,525
-lsp 169,":s;#FFFFFF☆☆☆☆☆☆☆☆☆☆", 525,550
+lsp 164,":s;#FFFFFF#AAAAAA戻る",600,550
 
 print 1
 
@@ -721,11 +742,16 @@ print 1
 	spbtn 161,161
 	spbtn 162,162
 	spbtn 163,163
+	spbtn 164,164
 	
 	btnwait %196
 	
-	;全部
-	if %196!=-1 if %196!=0 stop:csp -1:bg black,10
+	if %196==-1 reset
+	if %196==164 reset
+	if %196<100 goto *scenesel_loop
+
+	;回想中フラグを立てると、原作の回想判定ブロックの\\retでこの画面に戻る
+	stop:csp -1:bg black,10:mov {replay},1
 	
 	if %196==100 goto *l_RikH_01a_replay
 	if %196==101 goto *l_RikH_01b_replay
@@ -791,9 +817,6 @@ print 1
 	if %196==161 goto *l_Mei_5_03_replay
 	if %196==162 goto *l_Mei_5_07_replay
 	if %196==163 goto *l_Mei_5_07c_replay
-
-	if %196==-1 reset
-	if %196==0  reset
 goto *scenesel_loop
 ;----------------------------------------
 *start
@@ -806,9 +829,7 @@ bgmvol   %1030
 sevol    %1031
 voicevol %1032
 
-mov %40,0
 bg black,1
-mov {rs},"test"
 setwindow  50,470,25,2,26,26,0, 5,10,1,1,"library/avgsystem/img/outmessagewindow.png",  9,430
 erasetextwindow 0	;0でエフェクト時window出っぱなし
 
@@ -847,7 +868,7 @@ bg "script/title/img/titlebg.png",8
 	btnwait %0
 	if %0!=-1 if %0!=0 dwave 1,"script/title/img/titlebutton.b/se502.ogg"
 
-	if %0==61 csp -1:bg black 9:stop:mov %195,0:goto *l_op_op	;最初から
+	if %0==61 csp -1:bg black 9:stop:goto *l_op_op	;最初から
 	if %0==62 systemcall load:goto *titlemenu_loop1				;続きから
 	if %0==63 goto *titlemenu_2									;おまけ
 	if %0==64 goto *titlemenu_3									;ｲﾝﾌｫﾒｰｼｮﾝ
@@ -1122,9 +1143,33 @@ def message_replace(txt):
 def text_cnv(pre_converted_dir: Path, debug: bool):
 
 	#　クラス
-	ifclass = IfClass()
+	blocks = BlockClass()
 	varclass = VarClass()
 	effectclass = EffectClass()
+
+	# アモーレ収集画面は変数番号を間接参照するので連番で先に確保する
+	hsflg_vars = [varclass.str2var(f'Hselectflg{i}') for i in range(1, 14)]
+	replayvar = varclass.str2var('_replayflg')
+
+	# 条件を反転して、不成立時に飛ばす
+	inverse = {'==': '!=', '!=': '==', '<': '>=', '>=': '<', '>': '<=', '<=': '>'}
+
+	# 数値はそのまま、それ以外は変数に
+	def value(s: str):
+		return s if re.fullmatch(r'[0-9]+', s) else varclass.str2var(s)
+
+	def label_name(stem: str, name: str):
+		labelname = lower_AtoZ(f'l_{stem}_{name}')
+
+		#感嘆符削除
+		labelname = labelname.replace('!', '_')
+		labelname = labelname.replace('&', '_')
+
+		# ラベル名文字列チェック
+		if not re.fullmatch(r'[a-z0-9_]+', labelname):
+			raise ValueError(f'ERROR: ラベル名が不正です. {labelname}')
+
+		return labelname
 
 	# 結果テキスト行リスト
 	resulttxtline = []
@@ -1145,25 +1190,12 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 			# 文字列読み込み
 			s = f.read()
 
-			# 先頭に来てくれてない命令文を仕方なくここで置換
-			# 他作品に使い回す場合ここのチェックできてないと一発アウトなので注意
-			s = re.sub(r'//(.*?)\\then(.*?)\n', r'//\1＼then\2\n', s)
-			s = re.sub(r'//(.*?)\\jmp(.*?)\n', r'//\1＼jmp\2\n', s)
-			s = s.replace('\\then', '\n\\then')
-			s = s.replace('\\jmp', '\n\\jmp')
+			# 行の途中にある分岐命令は改行して先頭に持ってくる(コメント内は対象外)
+			s = re.sub(r'//.*', lambda m: m.group(0).replace('\\', '＼'), s)
+			s = re.sub(r'\\(then|else|jmp|ans)\b', r'\n\\\1', s, flags=re.IGNORECASE)
 
 			#topへ
-			startlabelname = lower_AtoZ(f'l_{s_path.stem}_TOP')
-
-			#感嘆符削除
-			startlabelname = startlabelname.replace('!', '_')
-			startlabelname = startlabelname.replace('&', '_')
-
-			# ラベル名文字列チェック
-			if not re.fullmatch(r'[A-z0-9_]+', startlabelname):
-				raise ValueError(f'ERROR: ラベル名が不正です. {startlabelname}')
-
-			resulttxtline.append(f'*{startlabelname}')
+			resulttxtline.append(f'*{label_name(s_path.stem, "TOP")}')
 
 			# 1行ずつ分割でfor
 			for line in s.split('\n'):
@@ -1208,17 +1240,7 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 					elif line.startswith('@@'):
 						# memo:	別ファイルで同じ名前が使われることは全然ある
 						# 		ファイル名+ラベル名→全部lowerが妥当か
-						labelname = lower_AtoZ(f'l_{s_path.stem}_{line[2:]}')
-
-						#感嘆符削除
-						labelname = labelname.replace('!', '_')
-						labelname = labelname.replace('&', '_')
-
-						# ラベル名文字列チェック
-						if not re.fullmatch(r'[A-z0-9_]+', labelname):
-							raise ValueError(f'ERROR: ラベル名が不正です. {labelname}')
-
-						line = f'*{labelname}'
+						line = f'*{label_name(s_path.stem, line[2:])}'
 						
 
 					# 表示、再生命令
@@ -1355,13 +1377,8 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 						
 						# select
 						elif (ll0 == '^select'):
-							ll1 = linelist[1] if (len(linelist) > 1) else ''
-							ll2 = linelist[2] if (len(linelist) > 2) else ''
-							ll3 = linelist[3] if (len(linelist) > 3) else ''
-							ll4 = linelist[4] if (len(linelist) > 4) else ''
-							if (len(linelist) > 5): raise ValueError(f'Error select: {linelist}')
-
-							line = f'select_def "{ll1}","{ll2}","{ll3}","{ll4}"'
+							choices = ','.join(f'"{message_replace(c.strip())}"' for c in linelist[1:])
+							line = f'csp 8:selnum {varclass.str2var("_selectButton")},{choices}'
 
 						#余り物
 						else:
@@ -1378,77 +1395,58 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 
 						# if
 						if (ll0 == '\\if'):
-							ifmatch = re.fullmatch(r'([A-z0-9_\[\]]+|"(.*?)")[\t\s]*([<>!=]{1,2})[\t\s]*([A-z0-9_\[\]]+|"(.*?)")', linelist[1])
+							ifmatch = re.fullmatch(r'\\if\s*,\s*(.+?)\s*(==|!=|<=|>=|<|>)\s*(.+)', line)
+							lhs, op, rhs = ifmatch.groups()
+							block = blocks.open_if(lhs)
 
-							# 左辺
-							if re.fullmatch(r'([0-9]+|"(.*?)")', ifmatch.group(1)):
-								lhs = ifmatch.group(1)
+							# \?srの結果 = 回想中かどうか
+							if (lhs == 'resultstr[0]'):
+								block['replay'] = True
+								line = f'if {replayvar}==0 goto *if_else_{block["no"]}'
+
+							# ディスクチェック等のシステム戻り値は常に不成立扱い
+							elif (lhs == 'resultint[0]'):
+								line = f'goto *if_else_{block["no"]}'
+
 							else:
-								lhs = f'{varclass.str2var(ifmatch.group(1))}'
-
-							# 右辺
-							if re.fullmatch(r'([0-9]+|"(.*?)")', ifmatch.group(4)):
-								rhs = ifmatch.group(4)
-							else:
-								rhs = f'{varclass.str2var(ifmatch.group(4))}'
-
-							line = (f'if {lhs}{ifmatch.group(3)}{rhs} goto *if_jump_{ifclass.getCount()}_true\n' +\
-								f'goto *if_jump_{ifclass.getCount()}_false')
-							
-							ifclass.appendUseif(ifclass.getCount())
-							ifclass.incrementCount()
+								line = f'if {value(lhs)}{inverse[op]}{value(rhs)} goto *if_else_{block["no"]}'
 						
 						# ifが真
 						elif (ll0 == '\\then'):
-							line = (f'*if_jump_{ifclass.getUseif()}_true')
+							line = f';{line}'
 
 						# ifが偽
 						elif (ll0 == '\\else'):
-							line = (f'goto *if_end_{ifclass.getUseif()}\n' +\
-								f'*if_jump_{ifclass.getUseif()}_false')
+							line = blocks.else_()
 						
 						# ifまたはcaseが終了
 						elif (ll0 == '\\end'):
-							if ifclass.getCaseCount():
-								line = (f'*ans_jump_{ifclass.getCount()}_{ifclass.getCaseCount()}\n')
-								ifclass.resetCaseCount()
-
-							else:
-								line = (f'*if_end_{ifclass.popUseif()}')
+							line = blocks.end()
 
 						# case
 						elif (ll0 == '\\case'):
-							if lower_AtoZ(linelist[1]) == 'g_day':
-								line = (f';{line}')
-
-							else:
-								line = (f';{line}')
-
-							ifclass.resetCaseCount()
-							ifclass.setCaseVar(f'{varclass.str2var(linelist[1])}')
-							ifclass.appendUseif(ifclass.getCount())
-							ifclass.incrementCount()
+							blocks.open_case(varclass.str2var(linelist[1].strip()))
+							line = f';{line}'
 
 						# ans
 						elif (ll0 == '\\ans'):
-
 							# ◯◯なら実行、ではなく◯◯ではないなら飛ばす、みたいな書き方
-							line = (f'*ans_jump_{ifclass.getCount()}_{ifclass.getCaseCount()}\n' +\
-			 							f'if {ifclass.getCaseVar()}!={linelist[1]} goto *ans_jump_{ifclass.getCount()}_{ifclass.getCaseCount()+1}')
-							ifclass.incrementCaseCount()
+							line = blocks.ans(value(linelist[1].strip()))
 						
 						# jmp
 						elif (ll0 == '\\jmp'):
+							target = linelist[1].strip()[2:]
 							if (len(linelist) > 2):
-								if (linelist[2] == '"Script\\HSelect\\HSelect.s"'):
-									line = ('goto *hselectmenu')
+								path = lower_AtoZ(linelist[2].strip().strip('"'))
+								if (path == 'script\\hselect\\hselect.s'):
+									line = 'goto *hselect'
 
 								else:
-									fn = re.fullmatch(r'"Scenario\\([A-z0-9-_]+)\.s"', linelist[2]).group(1)
-									line = (f'goto *l_{fn}_{linelist[1][2:]}')
+									fn = re.fullmatch(r'scenario\\([a-z0-9_-]+)\.s', path).group(1)
+									line = f'goto *{label_name(fn, target)}'
 
 							else:
-								line = (f'goto *l_{s_path.stem}_{linelist[1][2:]}')
+								line = f'goto *{label_name(s_path.stem, target)}'
 						
 						#cal
 						elif (ll0 == '\\cal'):
@@ -1465,24 +1463,31 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 							wt = int(linelist[1])
 							if debug: wt /= 10# debug時短く	
 							line = (f'wait {int(wt)}')
+
+						# タイトルへ戻る(\scp,sys の \r)
+						elif (ll0 == '\\r'):
+							line = 'reset'
+
+						# 回想中のみ一覧へ戻る
+						elif (ll0 == '\\ret') and blocks.in_replay():
+							line = 'goto *scenesel_start'
 						
 						#余り物
 						else:
-							if (linelist[0] in [
+							if (ll0 in [
 								'\\var', # ['\\var', 'img', 'nBlackBG'] のみ 詳細不明
 								'\\del', # ['\\del', 'nBlackBG'] のみ 詳細不明
 								'\\d',   # アクチ処理っぽい 消す
-								'\\ret', # エフェクト終了待ち？ とりあえず消す
+								'\\ret', # 回想以外の\retは不要
 								'\\play',# エンド処理のなにか？ とりあえず消す
 								'\\sub', # ['\\sub', '@@!FWActivateCheck', '"FW\\FWSystem.s"'] アクチ処理っぽい 消す
-								'\\scp', # 多分回想フラグ関係 めんどいので消す
+								'\\scp', # システム操作の対象指定 消す
 								'\\sc',  # 多分回想フラグ関係 めんどいので消す
-								'\\?sr', # 多分回想フラグ関係 めんどいので消す
+								'\\?sr', # 回想判定は直後の\ifで処理する
 								'\\clk', # クリック待ちっぽい 引数は知らん
 								'\\lkc', # 機能ロック関連 めんどいので消す
 								'\\lk',  # 機能ロック関連2 めんどいので消す
 								'\\l',   # エンディングでしか使ってないなにか めんどいので消す
-								'\\r',   # エンディングでしか使ってないなにか めんどいので消す
 								'\\i',   # エンディングでしか使ってないなにか めんどいので消す
 								'\\e',   # エンディングでしか使ってないなにか めんどいので消す
 								'\\p',   # エンディングでしか使ってないなにか めんどいので消す
@@ -1490,6 +1495,10 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 								line = f';{line}'
 							else:
 								varcomlist.append(linelist[0])
+
+					# 原作の記述ミス(\の無いelse)は本文扱いしない
+					elif (lower_AtoZ(line) == 'else'):
+						line = f';{line}'
 
 					# 文章
 					else:
@@ -1513,82 +1522,25 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 				# 行追加
 				resulttxtline.append(line)
 			
+			if blocks.stack:
+				raise ValueError(f'ERROR: if/caseが閉じていません. {s_path.name}')
+
 			resulttxtline.append('reset')
 
 	# 0.txt作成
 	txt = default_txt(
 		txt = '\n'.join(resulttxtline),
 		add0txt_effect = effectclass.geteflisttxt(),
-		rs = varclass.str2var('ResultStr[0]'),
-		sb = varclass.str2var('_selectButton'),
+		tale = varclass.str2var('g_TaleNo'),
+		amore = varclass.str2var('g_Amore'),
+		flg_base = int(hsflg_vars[0][1:]),
+		replay = replayvar,
 	)
 	
-	# ガバガバ修正シリーズ
-	txt = txt.replace(r'if %51<%52', '') # よく分からんけどこれ潰すと動くので
+	# 表示の修正
 	txt = txt.replace(r'ミスティメイ＠芽衣美', r'ミスティメイ')#名前修正
-	txt = txt.replace(r'if %57==1 ', r'')#必殺習得とそれ以外で分岐あるシーン強制的に潰す
-	txt = txt.replace(r'if %57==2 ', r'')#必殺習得とそれ以外で分岐あるシーン強制的に潰す
-	txt = txt.replace(r'if %57==3 ', r'')#必殺習得とそれ以外で分岐あるシーン強制的に潰す
-	txt = txt.replace(r'if %57==4 ', r'')#必殺習得とそれ以外で分岐あるシーン強制的に潰す
-	txt = txt.replace(r'if %57==5 ', r'')#必殺習得とそれ以外で分岐あるシーン強制的に潰す
-	txt = txt.replace(r'if %53==1 goto *if_jump_1_true',#1-1
-		r'goto *l_bat_1_01_Bat_1_01_D')#r'select "必殺技を覚えている", *l_bat_1_01_Bat_1_01_C,"必殺技を覚えていない",*l_bat_1_01_Bat_1_01_D')
-	txt = txt.replace(r'if %53==1 goto *if_jump_5_true',#1-2
-		r'select "必殺技を覚えている", *l_bat_1_02_Bat_1_02_C,"必殺技を覚えていない",*l_bat_1_02_Bat_1_02_D')
-	txt = txt.replace(r'if %53==1 goto *if_jump_9_true',#2-1
-		r'goto *l_bat_2_01_Bat_2_01_D')#r'select "エンジェリック分身を覚えている", *l_bat_2_01_Bat_2_01_C,"覚えていない",*l_bat_2_01_Bat_2_01_D')
-	txt = txt.replace(r'if %53==0 goto *if_jump_13_true',#2-2
-		r'select "必殺技を覚えている", *l_bat_2_02_Bat_2_02_D,"必殺技を覚えていない",*l_bat_2_02_Bat_2_02_E')
-	txt = txt.replace(r'if %53==1 goto *if_jump_17_true',#3-1
-		r'goto *l_bat_3_01_Bat_3_01_D')#r'select "天使の秘儀を覚えている", *l_bat_3_01_Bat_3_01_C,"天使の秘儀を覚えていない",*l_bat_3_01_Bat_3_01_D')
-	txt = txt.replace(r'if %53==1 goto *if_jump_21_true',#3-2
-		r'select "天使の秘儀を覚えている", *l_bat_3_02_Bat_3_02_C,"天使の秘儀を覚えていない",*l_bat_3_02_Bat_3_02_D')
-	txt = txt.replace(r'if %53==1 goto *if_jump_25_true',#4-1
-		r'goto *l_bat_4_01_Bat_4_01_D')#r'select "天使の秘儀を覚えている", *l_bat_4_01_Bat_4_01_C,"天使の秘儀を覚えていない",*l_bat_4_01_Bat_4_01_D')
-	txt = txt.replace(r'if %53==1 goto *if_jump_33_true',#4-2
-		r'select "天使の秘儀を覚えている", *l_bat_4_02_Bat_4_02_C,"天使の秘儀を覚えていない",*l_bat_4_02_Bat_4_02_D')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_4_true',
-		r'select "アモーレがたまっている", *l_bat_1_02_Bat_1_02_A,"アモーレがたまってない",*l_bat_1_02_Bat_1_02_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_0_true',
-		r'select "アモーレがたまっている", *l_bat_1_01_Bat_1_01_A,"アモーレがたまってない",*l_bat_1_01_Bat_1_01_B')
-	txt = txt.replace(r'goto *if_jump_4_false',
-		r'select "アモーレがたまっている", *l_bat_1_02_Bat_1_02_A,"アモーレがたまってない",*l_bat_1_02_Bat_1_02_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_8_true',
-		r'select "アモーレが貯まっている", *l_bat_2_01_Bat_2_01_A,"アモーレが貯まっていない",*l_bat_2_01_Bat_2_01_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_12_true',
-		r'select "アモーレが貯まっている", *l_bat_2_02_Bat_2_02_A,"アモーレが貯まっていない",*l_bat_2_02_Bat_2_02_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_16_true',
-		r'select "アモーレが貯まっている", *l_bat_3_01_Bat_3_01_A,"アモーレが貯まっていない",*l_bat_3_01_Bat_3_01_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_20_true',
-		r'select "アモーレが貯まっている", *l_bat_3_02_Bat_3_02_A,"アモーレが貯まっていない",*l_bat_3_02_Bat_3_02_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_24_true',
-		r'select "アモーレがたまっている", *l_bat_4_01_Bat_4_01_A,"アモーレがたまってない",*l_bat_4_01_Bat_4_01_B')
-	txt = txt.replace(r'if %51>=%52 goto *if_jump_32_true',
-		r'select "アモーレがたまっている", *l_bat_4_02_Bat_4_02_A,"アモーレがたまってない",*l_bat_4_02_Bat_4_02_B')
-	txt = txt.replace(r'if %85<%86 goto *if_jump_212_true',
-		r'select "ノーマルエッチを数多く行った場合", *l_rik_6_RikGoodEnd,"鬼畜エッチを数多く行った場合",*l_rik_6_RikBadEnd')
-	txt = txt.replace(r'goto *l_control_Tale3Day7_4', r'goto *l_ntalk_day19ni')
-	txt = txt.replace(r'goto *if_jump_168_false', r';goto *if_jump_168_false')
-	txt = txt.replace(r'if %70==1 goto *if_jump_201_true',
-		r'select "ラヴと過ごした場合", *l_ntalk_day1ni_A,"ラヴと過ごしてない",*l_ntalk_day1ni_B')
-	txt = txt.replace(r'goto *l_control_LoveCheck',
-		r'select "リカルートへ",*l_control_RikRoute,"メイルートへ",*l_control_MeiRoute,"ラヴリエルルートへ",*l_control_LovRoute')
-	txt = txt.replace(r'select_def "３', r'goto *l_mselect_SMplay;')#最終シーン選択固定(同じシーン繰り返しを避けるため)
+	txt = txt.replace(r'goto *l_control_meihtale4', r'reset')#原作にも無いラベルへのジャンプ(到達しない)
 	txt = txt.replace(r'lsp 99,"image/evg/Rik/RI045b.png",0,0', r'lsp 99,"image/evg/Rik/RI045b.png",0,0:print 10:click')#鬼畜ENDCG即切れ防止
-	txt = txt.replace(r'*l_bat_3_02_end', r'reset')#ここ負けても先進んでるので
-	txt = txt.replace(r'*l_meih_4_01_return', r'goto *l_mei_4_06_op')
-	txt = txt.replace(r'if %74==1 goto *if_jump_129_true',
-		r'select "メイ純愛エンドへ",*l_mei_5_07_op,"メイ鬼畜エンドへ",*l_mei_5_07c_op,"メイＢＡＤエンドへ",*l_mei_5_07b_op')
-	txt = txt.replace(r'goto *l_control_MeiBad2', r'gosub *staffroll:reset')#メイBAD強制終了するので対策
-	txt = txt.replace(r'goto *if_jump_42_false', r'goto *l_ntalk_day23ni')
-	txt = txt.replace(r'goto *if_jump_30_false', r'goto *l_lov_5_01_op')
-	txt = txt.replace(r'*if_end_107', r'mov %58,1:goto *l_ntalk_tale5')
-	txt = txt.replace('「大きなお世話だ」\\\n\n',#ラヴルート日付選択全滅なので手抜き１
-		'「大きなお世話だ」\\\nprint 1:csp 8:csp 21:csp 22:csp 23:csp 99:erasetextwindow 1:bg "image/bg/Black.png",12:erasetextwindow 0:chara_def "","","":print 15:bgmstop:goto *l_control_lovtale5day2\n')
-	txt = txt.replace(r'goto *if_jump_45_false', r'goto *l_ntalk_day28ni')
-	txt = txt.replace('「お、おやすみ」\\\n\n', #ラヴルート日付選択全滅なので手抜き２
-		'「お、おやすみ」\\\nprint 1:csp 8:csp 21:csp 22:csp 23:csp 99:erasetextwindow 1:bg "image/bg/Black.png",12:erasetextwindow 0:chara_def "","","":print 16:bgmstop:goto *l_lov_end_op\n')
-	txt = txt.replace('\n*l_control_hselect\n','\n*l_control_hselect\nif %195!=0 goto *scenesel_start\n')
 	
 	# 変換結果をファイルに保存
 	with open(Path(pre_converted_dir / '0.txt'), mode='w') as f:
@@ -1603,20 +1555,20 @@ def text_cnv(pre_converted_dir: Path, debug: bool):
 
 
 # 画像処理関数 - 本体
-def image_processing_main(input: Path, output: Path):
+def image_processing_main(input: Path, output: Path, cells: int = 3):
 
 	# 入力画像を開く（RGBAに変換しておくと安全）
 	img = Image.open(input).convert("RGBA")
 
 	# サイズ取得
 	w, h = img.size
-	part_h = h // 3
+	part_h = h // cells
 
-	# 縦3分割
-	parts = [img.crop((0, i * part_h, w, (i + 1) * part_h)) for i in range(3)]
+	# 縦分割
+	parts = [img.crop((0, i * part_h, w, (i + 1) * part_h)) for i in range(cells)]
 
-	# 横に並べるので幅は3倍、高さは1/3
-	new_img = Image.new("RGBA", (w * 3, part_h), (0, 0, 0, 0))
+	# 横に並べるので幅はcells倍、高さは1/cells
+	new_img = Image.new("RGBA", (w * cells, part_h), (0, 0, 0, 0))
 
 	# 貼り付け
 	for i, part in enumerate(parts):
@@ -1658,6 +1610,11 @@ def image_processing(pre_converted_dir: Path):
 		futures.append(executor.submit(image_processing_main, 
 			Path(pre_converted_dir / 'script' / 'customexit' / 'img' / 'no.png'), 
 			Path(pre_converted_dir / 'script' / 'customexit' / 'img' / 'no_.png')))
+
+		# アモーレ収集画面のボタン
+		hs_dir = Path(pre_converted_dir / 'script' / 'hselect' / 'image')
+		for name, cells in [('gobtn', 3), ('hlvbtnn', 4), ('hlvbtnh', 4), ('hlvbtnsh', 4)]:
+			futures.append(executor.submit(image_processing_main, hs_dir / f'{name}.png', hs_dir / f'{name}_.png', cells))
 		
 		concurrent.futures.as_completed(futures)
 
