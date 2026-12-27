@@ -908,7 +908,7 @@ def text_cnv(DIR_SCR, debug, same_hierarchy, str2var_cnt, define_dict, cfg_dict,
 						line = r';' + line#エラー防止の為コメントアウト	
 
 				elif ev_line:		
-					line += 'erasetextwindow 1:vsp 15,0:vsp 16,0:vsp 17,0:vsp 10,0:bg "cg\\' + ev_line[2] + '.png",'
+					line = 'erasetextwindow 1:vsp 15,0:vsp 16,0:vsp 17,0:vsp 10,0:bg "cg\\' + ev_line[1] + '.png",'
 					if ev_line[2] == 'FADE_SET':
 						line += '10:'
 					else:
