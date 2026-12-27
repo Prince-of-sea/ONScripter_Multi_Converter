@@ -17,8 +17,9 @@ def title_info():
 		'exe_name': ['夏めろ'],
 
 		'version': [
-			'夏めろ FANZA DL版',
-			'夏めろ DLsite DL版',
+			'夏めろ 初回版(2007/01/26)',
+			'夏めろ FANZA DL版(stone_0009)',
+			'夏めろ DLsite DL版(VJ011971)',
 		],
 
 		'notes': [
