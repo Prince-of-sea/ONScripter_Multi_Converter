@@ -26,9 +26,9 @@ def title_info():
 		'notes': [
 			'UI周りはONS標準の最低限のみ、原作の仕様はほぼ無視',
 			'スプライトのアニメーションはごく一部を除き未実装',
-			'立ち絵の表示位置が原作と違う、また移動が未実装',
-			'タイトル画面での鑑賞モードはOP再生テストに',
-			'タイトル画面でのカスタムはゲーム終了に\nONScripterはその仕様上、ハード側での強制終了だと、グローバル変数(クリアフラグ等)が保存されません\nかならずこちらから終了するようにしてください'
+			'立ち絵の移動/拡大はアニメーションせず切り替え表示',
+			'タイトル画面での鑑賞モードはOP再生テストに、カスタム(コンフィグ)は未対応',
+			'タイトル画面右上の「Ｘ」でゲーム終了\nONScripterはその仕様上、ハード側での強制終了だと、グローバル変数(クリアフラグ等)が保存されません\nかならずこちらから終了するようにしてください'
 		]
 	}
 
@@ -81,6 +81,9 @@ defsub voconfig_def
 defsub charahide_def
 defsub charashow_def
 defsub charamod_def
+defsub chclr
+defsub charamove_def
+defsub seqplay
 defsub name_set
 defsub swin
 defsub csp
@@ -89,44 +92,81 @@ defsub csp
 
 game
 ;----------------------------------------
-*charahide_def
-	getparam $1
-	if $10==$1 csp 10
-	if $11==$1 csp 11
-	
-return
-
+;立ち絵配置は原作(TyranoScript)準拠
+; 後から出た方が左かつ手前、1人なら中央(640)、2人なら426と852
+; $10/$11:キャラ名 $12/$13:画像 %120/%121:左端X(1280基準) %122/%123:拡大幅(0で等倍)
 *charashow_def
 	getparam $1,$2
-	
-	getspsize 11,%0,%1
-	getspsize 10,%2,%3
-	
-	if $11==$2 if %2==1 mov %0,1
-	;ここ適当謎仕様すぎるので後日修正したほうがいいかも
-	if %199!=1 if %0==1 mov $11,$2:lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,640-(%12/2):amsp 11,%8/%190,%191
-	if %199!=1 if %0!=1 mov $10,$2:lsp 10,"data/fgimage/"+$1,0,0:getspsize 10,%14,%15:mov %8,853-(%14/2):amsp 10,%8/%190,%191
-	if %199!=1 if %0!=1 getspsize 11,%12,%13:mov %8,427-(%12/2):                                         amsp 11,%8/%190,%191
-	if %199==1 if %0==1 mov $11,$2:lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,640-(%12/2):amsp 11,%8*3/4/%190,%191
-	if %199==1 if %0!=1 mov $10,$2:lsp 10,"data/fgimage/"+$1,0,0:getspsize 10,%14,%15:mov %8,853-(%14/2):amsp 10,%8*3/4/%190+30,%191
-	if %199==1 if %0!=1 getspsize 11,%12,%13:mov %8,427-(%12/2):                                         amsp 11,%8*3/4/%190-30,%191
+	if $10==$2 return
+	if $11==$2 return
+	mov $11,$10:mov $13,$12:mov %123,%122
+	mov $10,$2:mov $12,$1:mov %122,0
+	gosub *chlayout
+return
 
+*charahide_def
+	getparam $1
+	if $10!=$1 if $11!=$1 return
+	if $10==$1 mov $10,$11:mov $12,$13:mov %122,%123
+	mov $11,""
+	gosub *chlayout
+return
+
+;原作同様、消去時は表情を初期状態に戻す(全消去は誰か表示中の場合のみ)
+*chclr
+	if $10=="" return
+	mov $10,"":mov $11,"":csp 10:csp 11
+;<<-FACE_RESET->>
 return
 
 *charamod_def
 	getparam $1,$2
-	
-	getspsize 11,%0,%1
-	getspsize 10,%2,%3
-	
-	if $11==$2 if %2==1 mov %0,1
-	;ここも適当謎仕様すぎるので後日修正したほうがいいかも
-	if %199!=1 if %0==1 if $11==$2 lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,640-(%12/2):amsp 11,%8/%190,%191
-	if %199!=1 if %0!=1 if $10==$2 lsp 10,"data/fgimage/"+$1,0,0:getspsize 10,%14,%15:mov %8,853-(%14/2):amsp 10,%8/%190,%191
-	if %199!=1 if %0!=1 if $11==$2 lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,427-(%12/2):amsp 11,%8/%190,%191
-	if %199==1 if %0==1 if $11==$2 lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,640-(%12/2):amsp 11,%8*3/4/%190,%191
-	if %199==1 if %0!=1 if $10==$2 lsp 10,"data/fgimage/"+$1,0,0:getspsize 10,%14,%15:mov %8,853-(%14/2):amsp 10,%8*3/4/%190+30,%191
-	if %199==1 if %0!=1 if $11==$2 lsp 11,"data/fgimage/"+$1,0,0:getspsize 11,%12,%13:mov %8,427-(%12/2):amsp 11,%8*3/4/%190-30,%191
+	if $10==$2 mov $12,$1:gosub *chdraw
+	if $11==$2 mov $13,$1:gosub *chdraw
+return
+
+;移動(-9999は指定なし)
+*charamove_def
+	getparam $1,%125,%126
+	if $10==$1 if %125!=-9999 mov %120,%125
+	if $11==$1 if %125!=-9999 mov %121,%125
+	if $10==$1 if %126!=0 mov %122,%126
+	if $11==$1 if %126!=0 mov %123,%126
+	gosub *chdraw
+return
+
+*chlayout
+	mov %120,640:if $11!="" mov %120,426:mov %121,852
+	gosub *chdraw
+	if $10!="" getspsize 10,%125,%126:sub %120,%125*640/%124:amsp 10,%120*%124/1280,%191
+	if $11!="" getspsize 11,%125,%126:sub %121,%125*640/%124:amsp 11,%121*%124/1280,%191
+return
+
+*chdraw
+	csp 10:csp 11
+	mov $14,"data/fgimage":if %122!=0 itoa $14,%122:mov $14,"data/fgimage_"+$14
+	if $10!="" lsp 10,$14+"/"+$12,%120*%124/1280,%191
+	mov $14,"data/fgimage":if %123!=0 itoa $14,%123:mov $14,"data/fgimage_"+$14
+	if $11!="" lsp 11,$14+"/"+$13,%121*%124/1280,%191
+return
+
+;連番画像(15fps)+効果音での演出再生($14:名前 %182:枚数) 再生中の曲は流したまま
+*seqplay
+	getparam $14,%182
+	skipoff:csp 7
+	resettimer
+	dwave 1,"data/sound/"+$14+".ogg"
+*seqloop
+	gettimer %180
+	mov %181,%180*15/1000
+	if %181>=%182 goto *seqend
+	itoa $20,%181+1000
+	lsp 9,":c;data/video/"+$14+"/"+$20+".jpg",0,0
+	print 1
+	waittimer %181*1000/15+67
+	goto *seqloop
+*seqend
+	csp 9:print 10
 return
 
 *name_set
@@ -163,6 +203,7 @@ csp -1:print 1
 lsph 0,"data/bgimage_/title2.png",0,0
 
 getspsize 0,%0,%1
+mov %124,%0
 if %0==1280 mov %199,0
 if %0!=1280 mov %199,1
 
@@ -183,8 +224,22 @@ swin
 bgm "data/bgm/m1.ogg"
 dwave 1,"data/sound/yuria.ogg"
 
+*title
+;右上の終了ボタン(光の演出(9番)より手前に出すため6番)
+if %199!=1 lsp 6,":s/40,40,0;#ffffff#ffff00Ｘ",1224,8
+if %199==1 lsp 6,":s/20,20,0;#ffffff#ffff00Ｘ",1224/%190+%191,8/%190+%191
+
 if %334==0 goto *1syu
 if %334!=0 goto *2syu
+;----------------------------------------
+*noconfig
+csp -1:bg black,1
+if %199!=1 lsp 8,":s/40,40,0;#ffffffコンフィグは未対応です",400,340
+if %199==1 lsp 8,":s/20,20,0;#ffffffコンフィグは未対応です",400/%190+%191,340/%190+%191
+print 1
+click
+csp -1
+goto *title
 ;----------------------------------------
 *1syu
 lsp 9,"data/video/kin.webm.png",0,0
@@ -206,18 +261,20 @@ print 1
 	bclear
 	btrans
 	
-	exbtn_d     "C41C42C43C44"
-	exbtn 41,41,"P41C42C43C44"
-	exbtn 42,42,"C41P42C43C44"
-	exbtn 43,43,"C41C42P43C44"
-	exbtn 44,44,"C41C42C43P44"
+	exbtn_d     "C41C42C43C44P6"
+	exbtn 41,41,"P41C42C43C44P6"
+	exbtn 42,42,"C41P42C43C44P6"
+	exbtn 43,43,"C41C42P43C44P6"
+	exbtn 44,44,"C41C42C43P44P6"
+	exbtn  6,46,"C41C42C43C44P6,1"
 	
 	print 1
 	btnwait %50
 	if %50==41 csp -1:stop:goto *game_start1
 	if %50==42 systemcall load
 	if %50==43 csp -1:stop:bg black,9:mpegplay "data/video/op.webm",1:reset
-	if %50==44 csp -1:stop:bg black,9:end
+	if %50==44 goto *noconfig
+	if %50==46 csp -1:stop:bg black,9:end
 	
 goto *title_loopA
 ;----------------------------------------
@@ -243,20 +300,22 @@ print 1
 	bclear
 	btrans
 	
-	exbtn_d     "C41C42C43C44C45"
-	exbtn 41,41,"P41C42C43C44C45"
-	exbtn 42,42,"C41P42C43C44C45"
-	exbtn 43,43,"C41C42P43C44C45"
-	exbtn 44,44,"C41C42C43P44C45"
-	exbtn 45,45,"C41C42C43C44P45"
+	exbtn_d     "C41C42C43C44C45P6"
+	exbtn 41,41,"P41C42C43C44C45P6"
+	exbtn 42,42,"C41P42C43C44C45P6"
+	exbtn 43,43,"C41C42P43C44C45P6"
+	exbtn 44,44,"C41C42C43P44C45P6"
+	exbtn 45,45,"C41C42C43C44P45P6"
+	exbtn  6,46,"C41C42C43C44C45P6,1"
 	
 	print 1
 	btnwait %50
 	if %50==41 csp -1:stop:goto *game_start1
 	if %50==42 systemcall load
 	if %50==43 csp -1:stop:bg black,9:mpegplay "data/video/op.webm",1:reset
-	if %50==44 csp -1:stop:bg black,9:end
+	if %50==44 goto *noconfig
 	if %50==45 csp -1:stop:goto *game_start2
+	if %50==46 csp -1:stop:bg black,9:end
 	
 goto *title_loopB
 ;----------------------------------------
@@ -389,6 +448,43 @@ def mov2PNG_zugara2(p, values):#特別
 	im_tmp.save(p_result)
 
 
+def mov2SEQ(p, se, values):#映像を連番画像(15fps)と効果音に分離
+	p_dir = p.with_suffix('')
+	p_dir.mkdir(exist_ok=True)
+	cmd_list = [
+		['-i', p, '-vf', 'fps=15,scale=1280:720', '-q:v', '3', '-start_number', '1000', '-y', p_dir / '%d.jpg'],
+		['-i', p, '-vn', '-c:a', 'copy', '-y', se],
+	]
+
+	if values:
+		from requiredfile_locations import location_env # type: ignore
+		from utils import subprocess_args # type: ignore
+		ffmpeg_Path = location_env('ffmpeg')
+		for c in cmd_list: sp.run([ffmpeg_Path] + c, **subprocess_args())
+
+	else:
+		for c in cmd_list: sp.run(['ffmpeg'] + c)
+
+	p.unlink()
+	return len(list(p_dir.glob('*.jpg')))
+
+
+def fg_zoom_main(fgimage, storage, width):#chara_moveでの拡大表示用(左上基準、画面下は切り落とし)
+	im = Image.open(fgimage / storage).convert('RGBA')
+	imr = im.resize((width, im.height * width // im.width), Image.Resampling.LANCZOS).crop((0, 0, width, im.height))
+	br = Path(fgimage.parent / ('fgimage_' + str(width)) / storage)
+	br.parent.mkdir(parents=True, exist_ok=True)
+	imr.save(br, format="PNG")
+	return
+
+
+def fg_zoom(fgimage, zoom_list):
+	with concurrent.futures.ThreadPoolExecutor() as executor:
+		list(executor.map(lambda z: fg_zoom_main(fgimage, *z), zoom_list))
+
+	return
+
+
 def bg_brightness_main(b):
 	br = Path(b.parent.parent / 'title_' / b.name)
 	if (b.suffix == '.png'):
@@ -444,7 +540,7 @@ def junk_del(PATH_DICT):
 
 
 # txt置換→0.txt出力関数
-def text_cnv(DEBUG_MODE, zero_txt, scenario):
+def text_cnv(DEBUG_MODE, zero_txt, scenario, seq_frames):
 
 	# effect管理用変数
 	effect_startnum = 10
@@ -456,6 +552,9 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 
 	#select文の選択肢文字列保持
 	sel = []
+
+	#chara_moveで拡大するキャラと幅
+	zoom = set()
 
 	#キャラ設定管理 - どうせ初回に一括読み込みなのでpython側で変数取っちゃっていいかなって
 	chara = {}
@@ -514,7 +613,7 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 						if d_time == '0': d_time = '1'
 						
 						s, effect_startnum, effect_list = effect_edit(d_time, d_method, effect_startnum, effect_list)
-						line = 'csp 11:csp 10:bg "data\\bgimage_\\' + d['storage'] + '",' + s
+						line = 'bg "data\\bgimage_\\' + d['storage'] + '",' + s
 
 					elif (kr_cmd == 'glink'):
 						sel.append({'text':d['text'], 'target':d['target']})
@@ -551,10 +650,24 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 						line += 'charamod_def $' + str(chara[d['name']]['index']) + ',"'+d['name']+'":print 9'
 
 					elif (kr_cmd == 'chara_hide'):
-						line = 'charahide_def "'+d['name']+'":print 9'
+						c = chara[d['name']]
+						line = 'charahide_def "'+d['name']+'":mov $' + str(c['index']) + ',"' + c['face']['default'] + '":print 9'
 
 					elif (kr_cmd == 'chara_hide_all'):
-						line = 'csp 11:csp 10:print 10'
+						line = 'chclr:print 10'
+
+					elif (kr_cmd in ['anim', 'chara_move']):
+						#anim/chara_moveのleftは絶対座標、+=/-=(1pxの揺れ)は省略
+						m = re.search(r'left\s*=\s*"?\s*([+\-]=)?\s*([+\-]?\d+)', line)
+						left = int(m[2]) if m and not m[1] else -9999
+						width = int(d.get('width', 0))
+						if width:
+							zoom.update((v, width) for v in chara[d['name']]['face'].values())
+
+						if (left != -9999) or width:
+							line = 'charamove_def "' + d['name'] + '",' + str(left) + ',' + str(width) + ':print 10'
+						else:
+							line = ''
 
 					elif (kr_cmd == 'p'):
 						line = '\\'
@@ -607,6 +720,8 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 
 					elif (kr_cmd == 'movie'):
 						line = 'mpegplay "data/video/' + d['storage'] + '",0'
+						name = Path(d['storage']).stem
+						if name in seq_frames: line = 'seqplay "' + name + '",' + str(seq_frames[name])
 						if (d['storage'] =='zenkaiten.webm'): line += ':dwavestop 2'#↑例外の後処理
 
 					elif (kr_cmd == 'layermode_movie'):
@@ -629,7 +744,7 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 					elif (kr_cmd == 'mtext'):
 						line = ''#text="BAD END『相合傘』"との表記 没シナリオ？別作品の流用？
 
-					elif (kr_cmd in ['mask_off', 'resetfont', 'font', 'wa', 'cm','clearfix','anim','start_keyconfig','vostart', 'chara_move', 'showmenubutton', 'add_theme_button', 'hidemenubutton', 'button']):
+					elif (kr_cmd in ['mask_off', 'resetfont', 'font', 'wa', 'cm','clearfix','start_keyconfig','vostart', 'showmenubutton', 'add_theme_button', 'hidemenubutton', 'button']):
 						line = ''#めんどくなってきたのでまとめて削除
 
 					#他
@@ -660,12 +775,13 @@ def text_cnv(DEBUG_MODE, zero_txt, scenario):
 	txt = txt.replace(r';<<-VOICE_IF1->>', add0txt_voiceif1)
 	txt = txt.replace(r';<<-VOICE_IF2->>', add0txt_voiceif2)
 	txt = txt.replace(r';<<-EFFECT->>', add0txt_effect)
+	txt = txt.replace(r';<<-FACE_RESET->>', ':'.join('mov $' + str(v['index']) + ',"' + v['face']['default'] + '"' for v in chara.values() if len(v['face']) > 1))
 	txt += '\nreturn'
 
 	#出力結果を書き込み
 	open(zero_txt, 'w', encoding='cp932', errors='ignore').write(txt)
 
-	return
+	return zoom
 
 
 # メイン関数
@@ -720,8 +836,14 @@ def main(values: dict = {}, values_ex: dict = {}, pre_converted_dir: Path = Path
 	#存在しない場合終了
 	if not dir_check_result: return
 
+	#パチンコ演出の動画は連番画像+効果音に
+	seq_frames = {n: mov2SEQ(Path(PATH_DICT['video'] / (n + '.webm')), Path(PATH_DICT['sound'] / (n + '.ogg')), values) for n in ['last2', 'zenkaiten']}
+
 	#txt置換→0.txt出力
-	text_cnv(debug, PATH_DICT2['0_txt'], PATH_DICT['scenario'])
+	zoom = text_cnv(debug, PATH_DICT2['0_txt'], PATH_DICT['scenario'], seq_frames)
+
+	#拡大立ち絵作成
+	fg_zoom(PATH_DICT['fgimage'], zoom)
 
 	#背景リサイズ
 	bg_resize(PATH_DICT['bgimage'])
