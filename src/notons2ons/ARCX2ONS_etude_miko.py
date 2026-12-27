@@ -31,7 +31,6 @@ def title_info():
 			'おまけ(回想モードなど)は未実装',
 			'半透明の立ち絵が表示されない',
 			'画面遷移はフェードのみ',
-			'たまに立ち絵がズレる',
 		]
 	}
 
@@ -575,13 +574,17 @@ return
 *def_setpos_int
 	getparam $1,%2,%3
 
-	if $1=="chr_1" mov $5,$val_chr_1
-	if $1=="chr_2" mov $5,$val_chr_2
-	if $1==""      mov $5,$val_onstmp
+	if $1=="chr_1" mov %5,val_chr_1
+	if $1=="chr_2" mov %5,val_chr_2
+	if $1==""      mov %5,val_onstmp
 	
 	if $1=="chr_1" mov %chr_1x, %2:mov %chr_1y, %3
 	if $1=="chr_2" mov %chr_2x, %2:mov %chr_2y, %3
 	if $1==""      mov %onstmpx,%2:mov %onstmpy,%3
+
+	if $1=="chr_1" getspsize %5,%8,%9:msp %5,%chr_1x-(%8/2),%chr_1y
+	if $1=="chr_2" getspsize %5,%8,%9:msp %5,%chr_2x-(%8/2),%chr_2y
+	if $1==""      msp %5,%onstmpx,%onstmpy
 	
 	print 9
 return
@@ -589,11 +592,8 @@ return
 *def_alpha
 	getparam $1,%2
 
-	getspsize %5,%8,%9
-	
-	;if $1=="bg" 
-	if $1=="chr_1" msp %5,%chr_1x-(%8/2),%chr_1y,%2
-	if $1=="chr_2" msp %5,%chr_2x-(%8/2),%chr_2y,%2
+	if $1=="chr_1" mov %5,val_chr_1:getspsize %5,%8,%9:msp %5,%chr_1x-(%8/2),%chr_1y,%2
+	if $1=="chr_2" mov %5,val_chr_2:getspsize %5,%8,%9:msp %5,%chr_2x-(%8/2),%chr_2y,%2
 return
 ;----------------------------------------
 *setwin
