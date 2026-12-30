@@ -1,4 +1,5 @@
 from .KIRIKIRI2ONS_ST_miku import title_info, main
+from .KIRIKIRI2ONS_ST_miku2 import title_info, main
 from .KIRIKIRI2ONS_Moviendo_otomec import title_info, main
 from .KIRIKIRI2ONS_COMP_mama2 import title_info, main
 from .KIRIKIRI2ONS_unclesheep_mgirlm import title_info, main
